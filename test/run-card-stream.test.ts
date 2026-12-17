@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunCardStream } from '../src/card/run-card-stream';
 import { card, mdStream } from '../src/card/cards';
+import { attachRunImages, buildRunCard, buildRunCardPlain, type RunCardState } from '../src/card/run-card';
+import { IMAGE_FINALIZE_GRACE_MS } from '../src/card/outbound-images';
+import { initialState, reduce } from '../src/card/run-state';
 
 /** A live frame whose only element is the streamed answer ({@link mdStream}). */
 function frame(answer: string) {
@@ -15,7 +18,7 @@ function frame(answer: string) {
 function fakeChannel(contentErrs: unknown[] = [], updateErrs: unknown[] = []) {
   const contents: Array<{ content: string; sequence: number }> = [];
   const settings: Array<{ settings: string; sequence: number }> = [];
-  const updates: Array<{ data: string; sequence: number; at: number }> = [];
+  const updates: Array<{ cardId: string; data: string; sequence: number; at: number }> = [];
   let errIdx = 0;
   let updErrIdx = 0;
   return {
@@ -27,9 +30,9 @@ function fakeChannel(contentErrs: unknown[] = [], updateErrs: unknown[] = []) {
         v1: {
           card: {
             create: async () => ({ data: { card_id: 'c_1' } }),
-            update: async (p: { data: { card: { data: string }; sequence: number } }) => {
+            update: async (p: { path: { card_id: string }; data: { card: { data: string }; sequence: number } }) => {
               if (updErrIdx < updateErrs.length) throw updateErrs[updErrIdx++];
-              updates.push({ data: p.data.card.data, sequence: p.data.sequence, at: Date.now() });
+              updates.push({ cardId: p.path.card_id, data: p.data.card.data, sequence: p.data.sequence, at: Date.now() });
               return {};
             },
             settings: async (p: { data: { settings: string; sequence: number } }) => {
@@ -186,6 +189,113 @@ describe('RunCardStream.updateCard — 终局帧保障（M-4）', () => {
     expect(ch.updates[1].data).toContain('terminal');
     expect(ch.updates[1].data).not.toContain('late repaint');
     expect(ch.updates[1].sequence).toBeGreaterThan(ch.updates[0].sequence);
+  });
+});
+
+describe('terminal image delivery', () => {
+  afterEach(() => vi.useRealTimers());
+  const answer = 'Original answer ![page](one.png)';
+
+  async function slowImage(chatId: string) {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    const stream = new RunCardStream();
+    const rc: RunCardState = {
+      rs: reduce(initialState, { type: 'text_delta', itemId: 'a', delta: answer }),
+      cardKey: 'om_1', goalControls: true,
+    };
+    await stream.create(channel, chatId, buildRunCard(rc), {});
+    let finish!: (keys: Map<string, string>) => void;
+    const pending = new Promise<Map<string, string>>((resolve) => { finish = resolve; });
+    const upload = vi.fn((_sources: string[]) => pending);
+    const worker = attachRunImages({ stream, rc, channel, upload });
+    const resolve = () => finish(new Map([['one.png', 'key_one']]));
+    return { stream, channel, rc, worker, upload, resolve };
+  }
+
+  it('does not upload a still-pending streaming ref again during finalization', async () => {
+    const { stream, worker, upload, resolve } = await slowImage('image_dedup');
+    worker.refresh(answer);
+    const settled = stream.settleImages(answer);
+    resolve();
+    expect((await settled).get('one.png')).toBe('key_one');
+    expect(upload.mock.calls).toEqual([[['one.png']]]);
+  });
+
+  it.each(['stream', 'tail'])('backfills a late %s upload on the same terminal snapshot without holding up the turn', async (phase) => {
+    const { stream, channel, rc, worker, resolve } = await slowImage('image_' + phase);
+    if (phase === 'stream') worker.refresh(answer);
+    rc.rs = reduce(rc.rs, { type: 'done', turnId: 't' });
+    const settled = stream.settleImages(answer);
+    await vi.advanceTimersByTimeAsync(IMAGE_FINALIZE_GRACE_MS);
+    rc.images = await settled;
+    const terminal = stream.finalizeCard(channel, buildRunCard(rc));
+    rc.rs = initialState; // a later render must not re-open the running UI
+    await vi.runAllTimersAsync();
+    await expect(terminal).resolves.toBe(true);
+    expect(channel.updates).toHaveLength(1);
+    expect(channel.updates[0].data).toContain('未能显示');
+
+    resolve();
+    await vi.runAllTimersAsync();
+    expect(channel.updates).toHaveLength(2);
+    const last = channel.updates[1];
+    expect(last.cardId).toBe('c_1');
+    expect(last.sequence).toBeGreaterThan(channel.updates[0].sequence);
+    expect(last.data).toContain('Original answer');
+    expect(last.data).toContain('"img_key":"key_one"');
+    expect(last.data).not.toContain('未能显示');
+    expect(last.data).not.toContain('run.stop');
+    expect(JSON.parse(last.data).config.streaming_mode).not.toBe(true);
+  });
+
+  it.each(['replace', 'close'])('discards a queued live image repaint on worker %s', async (action) => {
+    const { stream, channel, rc, worker, resolve } = await slowImage('image_' + action);
+    await stream.updateCard(channel, frame('newer state'));
+    worker.refresh(answer);
+    resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    if (action === 'replace') attachRunImages({ stream, channel, rc, upload: async () => new Map() });
+    else worker.close();
+    await vi.runAllTimersAsync();
+    expect(channel.updates).toHaveLength(1);
+    expect(channel.updates[0].data).toContain('newer state');
+  });
+
+  it.each(['demotion', 'replacement'])('respects a terminal %s between independent image batches', async (action) => {
+    const { stream, channel, rc, worker, upload, resolve } = await slowImage('terminal_' + action);
+    worker.refresh(answer);
+    let finishTail!: (keys: Map<string, string>) => void;
+    upload.mockImplementationOnce(() => new Promise((done) => { finishTail = done; }));
+    const text = answer + '\n![second](two.png)';
+    rc.rs = reduce(rc.rs, { type: 'text', itemId: 'a', text });
+    rc.rs = reduce(rc.rs, { type: 'done', turnId: 't' });
+    const link = { token: 'FILETOKEN', element: { tag: 'markdown', element_id: 'local_file_0', content: 'Get file' } };
+    rc.localFiles = { text: text + '\nFILETOKEN', links: [link] };
+    const settled = stream.settleImages(text);
+    await vi.advanceTimersByTimeAsync(IMAGE_FINALIZE_GRACE_MS);
+    rc.images = await settled;
+    await stream.finalizeCard(channel, buildRunCard(rc));
+    resolve();
+    await vi.runAllTimersAsync();
+    // The independent tail upload must not block the successful first batch.
+    expect(channel.updates.at(-1).data).toContain('"img_key":"key_one"');
+    link.element = { ...link.element, content: 'View file' };
+    const next = action === 'demotion' ? buildRunCardPlain(rc) : card([{ tag: 'markdown', content: 'new state' }]);
+    const updated = stream.updateCard(channel, next, action === 'demotion' ? 'demote' : 'replace');
+    await vi.runAllTimersAsync();
+    await updated;
+    finishTail(new Map([['two.png', 'key_two']]));
+    await vi.runAllTimersAsync();
+    const last = channel.updates.at(-1).data;
+    if (action === 'demotion') {
+      expect(last).toContain('"img_key":"key_one"');
+      expect(last).toContain('"img_key":"key_two"');
+      expect(last).toContain('View file');
+      expect(last).not.toContain('Get file');
+    } else {
+      expect(last).toContain('new state');
+    }
   });
 });
 
