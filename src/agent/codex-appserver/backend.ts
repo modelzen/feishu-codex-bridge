@@ -522,10 +522,14 @@ class CodexThread implements AgentThread {
   }
 }
 
+const MODEL_CACHE_TTL_MS = 60_000;
+const MAX_MODEL_PAGES = 20;
+
 export class CodexAppServerBackend implements AgentBackend {
   readonly id = 'codex-appserver';
   readonly displayName = 'Codex (app-server)';
-  private modelCache: ModelInfo[] | null = null;
+  private modelCache?: { models: ModelInfo[]; expiresAt: number };
+  private modelRefresh?: Promise<ModelInfo[]>;
 
   constructor(private readonly titleDeps: CodexTitleBackendDeps = DEFAULT_TITLE_DEPS) {}
 
@@ -553,18 +557,17 @@ export class CodexAppServerBackend implements AgentBackend {
   }
 
   async listModels(): Promise<ModelInfo[]> {
-    if (this.modelCache) return this.modelCache;
-    if (!resolveCodexBin()) return STATIC_MODELS;
-    try {
-      // 常驻 utility client（M-2）：原本每次付一套 spawn+initialize，现在共享复用。
-      const res = await utilityRequest<{ data?: RawModel[] }>('model/list', { limit: 50 });
-      const models = (res.data ?? []).map(mapModel);
-      this.modelCache = models.length ? models : STATIC_MODELS;
-      return this.modelCache;
-    } catch (err) {
-      log.fail('agent', err, { phase: 'model/list' });
-      return STATIC_MODELS;
-    }
+    if (this.modelCache && Date.now() < this.modelCache.expiresAt) return this.modelCache.models;
+    // Prewarm and concurrent pickers share one read. Never cache a fallback
+    // or a partial catalog: the next request should be able to recover.
+    this.modelRefresh ??= readModelCatalog()
+      .then((models) => {
+        if (!models.length) return STATIC_MODELS;
+        this.modelCache = { models, expiresAt: Date.now() + MODEL_CACHE_TTL_MS };
+        return models;
+      })
+      .finally(() => { this.modelRefresh = undefined; });
+    return this.modelRefresh;
   }
 
   async listThreads(cwd: string, limit = 15): Promise<ThreadSummary[]> {
@@ -792,6 +795,33 @@ interface RawModel {
   isDefault?: boolean;
   supportedReasoningEfforts?: { reasoningEffort: ReasoningEffort }[];
   defaultReasoningEffort?: ReasoningEffort;
+}
+
+async function readModelCatalog(): Promise<ModelInfo[]> {
+  if (!resolveCodexBin()) return [];
+  const models = new Map<string, ModelInfo>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    for (let page = 0; page < MAX_MODEL_PAGES; page++) {
+      const res: { data: RawModel[]; nextCursor?: string | null } = await utilityRequest(
+        'model/list', { limit: 50, ...(cursor !== undefined ? { cursor } : {}) },
+      );
+      for (const raw of res.data) {
+        if (typeof raw.id === 'string' && raw.id.trim() && !models.has(raw.id)) {
+          models.set(raw.id, mapModel(raw));
+        }
+      }
+      if (res.nextCursor == null) return [...models.values()];
+      if (cursors.has(res.nextCursor)) throw new Error('model/list returned a repeated cursor');
+      cursor = res.nextCursor;
+      cursors.add(cursor);
+    }
+    throw new Error('model/list exceeded the page limit');
+  } catch (err) {
+    log.fail('agent', err, { phase: 'model/list' });
+    return [];
+  }
 }
 
 function mapModel(m: RawModel): ModelInfo {
