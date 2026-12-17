@@ -38,7 +38,7 @@ export interface ModelCardState {
   requesterOpenId: string;
   models: ModelInfo[];
   model: string;
-  effort: ReasoningEffort;
+  effort?: ReasoningEffort;
   /** the backend whose models this card lists（写回会话前复核，防跨后端把一个后端的
    * model id 持久化进另一后端的会话——resume 时会喂坏 CLI）。旧卡缺省。 */
   backend?: string;
@@ -51,29 +51,34 @@ export interface ModelCardState {
  * The `/model` card —— **按后端能力自适应**，对齐 Codex 的诚实体验：
  *   - 只在「当前模型真的有 supportedEfforts」时才显示 effort 下拉（没有就不显示，不
  *     回退成点了没用的假 low/medium/high）。
- *   - 只在「有多个可见模型」时才显示模型下拉（单模型用文字呈现，不给只有一项的下拉）。
+ *   - 有多个可见模型，或恢复的会话尚无已知模型时，允许显式选模型。
  *   - 既不能切模型也不能调 effort 的后端 → 纯信息卡 + 明确「此后端不支持在此切换」。
  * 能调的给控件、不能调的给清晰说明（不静默、不造假）。
  */
 export function buildModelCard(state: ModelCardState): CardObject {
   const visible = state.models.filter((m) => !m.hidden);
-  const cur = state.models.find((m) => m.id === state.model);
+  const cur = visible.find((m) => m.id === state.model);
   const efforts = cur?.supportedEfforts ?? [];
-  const canPickModel = visible.length > 1;
+  const canPickModel = visible.length > 1 || (visible.length === 1 && !cur);
   const canPickEffort = efforts.length > 0;
   const curLabel = cur?.displayName ?? state.model;
 
   const elements: CardElement[] = [md('🧠 **模型 / 推理强度**')];
 
-  if (canPickModel || canPickEffort) {
-    elements.push(note('选择后下一轮生效'), hr());
+  if (!visible.length) {
+    elements.push(note('未能获取可用模型，请稍后重新发 /model。'));
+  } else if (canPickModel || canPickEffort) {
+    const timing = state.backend === 'claude-agent'
+      ? 'Claude 的推理强度设置在重新连接会话时生效。'
+      : '选择后下一轮生效';
+    elements.push(note(timing), hr());
     const controls: CardElement[] = [];
     if (canPickModel) {
       controls.push(
         selectStatic({
           actionId: MC.model,
           placeholder: '选择模型',
-          initial: state.model,
+          initial: cur?.id,
           options: visible.map((m) => ({ label: m.displayName, value: m.id })),
         }),
       );
@@ -83,15 +88,17 @@ export function buildModelCard(state: ModelCardState): CardObject {
         selectStatic({
           actionId: MC.effort,
           placeholder: 'effort',
-          initial: state.effort,
+          initial: state.effort && efforts.includes(state.effort) ? state.effort : undefined,
           options: efforts.map((e) => ({ label: `effort：${reasoningEffortLabel(e)}`, value: e })),
         }),
       );
     }
     elements.push(actions(controls));
     // 只有一个维度可调时，给另一维度一句说明（避免「为什么只有一个下拉」的困惑）。
-    if (canPickModel && !canPickEffort) {
-      elements.push(note('该后端不调节推理强度（思考由模型自动调度，无 Codex 那样的 effort 档）'));
+    if (!cur) {
+      elements.push(note('当前会话的模型未知或不可用，请先选择模型。'));
+    } else if (canPickModel && !canPickEffort) {
+      elements.push(note('该模型不调节推理强度。'));
     }
   } else {
     // 既不能切模型也不能调 effort 的后端 → 信息卡，明确「此后端不支持」。
