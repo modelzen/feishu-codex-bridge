@@ -195,18 +195,19 @@ export async function upsertSession(rec: SessionRecord): Promise<void> {
 
 /** Patch fields of an existing session; no-op if it doesn't exist. `patch` 可以是
  * 对象，或一个 `(s) => patch` 函数——后者在同一临界区内基于**最新盘值**计算补丁，
- * 避免并发读-改-写丢更新。 */
+ * 避免并发读-改-写丢更新。返回 null 则跳过写入（包括 updatedAt）。 */
 export async function patchSession(
   threadId: string,
   patch:
     | Partial<Omit<SessionRecord, 'threadId'>>
-    | ((s: SessionRecord) => Partial<Omit<SessionRecord, 'threadId'>>),
+    | ((s: SessionRecord) => Partial<Omit<SessionRecord, 'threadId'>> | null),
 ): Promise<void> {
   return withLock(async () => {
     const store = await read();
     const rec = store.sessions.find((s) => s.threadId === threadId);
     if (!rec) return;
     const actual = typeof patch === 'function' ? patch(rec) : patch;
+    if (actual === null) return;
     const target = rec as unknown as Record<string, unknown>;
     for (const [k, v] of Object.entries(actual)) {
       if (v !== undefined) target[k] = v;

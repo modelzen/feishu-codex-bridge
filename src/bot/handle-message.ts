@@ -805,7 +805,14 @@ export function createOrchestrator(
   /** pending /resume cards, keyed by the card's messageId */
   const resumePending = new Map<string, ResumeCardState>();
   /** pending /model cards, keyed by the card's messageId */
-  const modelPending = new Map<string, ModelCardState>();
+  type PendingModelCard = ModelCardState & {
+    baseKey: string;
+    sessionId: string;
+    sessionCreatedAt: number;
+    projectCreatedAt: number;
+    cwd: string;
+  };
+  const modelPending = new Map<string, PendingModelCard>();
   /** active runs indexed by their run card's messageId (for ⏹ 中止) */
   const runsByCard = new Map<string, ActiveState>();
   /** latest run-card state by messageId (to demote a previous turn's card) */
@@ -1004,7 +1011,7 @@ export function createOrchestrator(
         return;
       }
       if (cmd === 'model') {
-        postModelCard(msg, ts.sessionKey, false); // 单会话群：扁平引用回复，卡片直接出现在会话里，不另起话题
+        postModelCard(msg, project, ts.sessionKey, false); // 单会话群：扁平引用回复，卡片直接出现在会话里，不另起话题
         return;
       }
       if (cmd === 'compact') {
@@ -1054,7 +1061,7 @@ export function createOrchestrator(
       }
       const ts = turnSession(msg.threadId, project, msg.senderId);
       if (cmd === 'model') {
-        postModelCard(msg, ts.sessionKey, true); // 已在话题里：卡片就发在当前话题内
+        postModelCard(msg, project, ts.sessionKey, true); // 已在话题里：卡片就发在当前话题内
         return;
       }
       if (cmd === 'compact') {
@@ -1881,29 +1888,32 @@ export function createOrchestrator(
   /** @bot /model: post the model/effort picker for the session keyed by
    * `sessionKey` (topic threadId for multi, chatId for single).
    * Detached — listModels can cold-spawn an app-server; see postResumeCard. */
-  function postModelCard(msg: NormalizedMessage, sessionKey: string, inThread: boolean): void {
+  function postModelCard(msg: NormalizedMessage, project: Project, sessionKey: string, inThread: boolean): void {
     void withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
       try {
-        // 按会话/项目后端路由（已有会话以记录为准，未开张的用项目配置）：
-        // claude 项目的 /model 卡绝不能列 codex 模型——选中即经 patchSession
-        // 持久化，重启 resume 会把 codex model id 喂给 claude CLI，会话坏死。
-        const [rec, project] = await Promise.all([getSession(sessionKey), getProjectByChatId(msg.chatId)]);
-        const be = backendFor(rec?.backend ?? project?.backend);
+        const rec = await getSession(sessionKey);
+        if (!rec?.sessionId || rec.chatId !== msg.chatId) {
+          await channel.send(
+            msg.chatId,
+            { markdown: '请先发送一条普通消息建立会话，再发 /model。' },
+            { replyTo: msg.messageId, replyInThread: inThread },
+          );
+          return;
+        }
+        const be = backendFor(rec.backend);
         const models = await listModels(be);
-        // Seed the /model card's "current" from the project default (when this
-        // topic has no session record yet) so a fresh topic shows what it WILL
-        // start on; pickDefault validates it against the live list.
-        const def = pickDefault(models, { model: project?.defaultModel, effort: project?.defaultEffort });
-        // 记录里跨后端污染的 model id（旧版未路由的 /model 卡写入）不在本后端
-        // 列表里——回落默认，别把坏值当 select 初值渲染。
-        const recModel = rec?.model && models.some((m) => m.id === rec.model) ? rec.model : undefined;
-        const state: ModelCardState = {
+        const state: PendingModelCard = {
           chatId: msg.chatId,
           threadId: sessionKey,
+          baseKey: inThread ? msg.threadId! : msg.chatId,
+          sessionId: rec.sessionId,
+          sessionCreatedAt: rec.createdAt,
+          projectCreatedAt: project.createdAt,
+          cwd: project.cwd,
           requesterOpenId: msg.senderId,
           models,
-          model: recModel ?? def.model,
-          effort: rec?.effort ?? def.effort,
+          model: rec.model ?? '', // /resume may not expose the host's model
+          effort: pickDefault(models, rec).effort,
           backend: be.id,
           createdAt: Date.now(),
         };
@@ -2262,40 +2272,74 @@ export function createOrchestrator(
     return state;
   }
 
-  dispatcher
-    .on(MC.model, ({ evt, option }) => {
+  for (const action of [MC.model, MC.effort]) {
+    dispatcher.on(action, ({ evt, option }) => {
       const state = authPending(modelPending, evt);
-      if (!state || !option) return;
+      if (!state || !option || evt.chatId !== state.chatId) return;
+      // Snapshot the selection before the settle delay: a concurrent model
+      // click must not redirect an effort meant for the previous model.
+      const changingModel = action === MC.model;
+      const id = changingModel ? option : state.model;
+      const offered = state.models.find((m) => m.id === id && !m.hidden);
       settleUpdate(evt.messageId, async () => {
-        // 防跨后端写入：卡片建立后会话后端可能已变（/resume 换绑等）——这张卡
-        // 列的是 state.backend 的模型，写进别的后端的会话记录会让 resume 把
-        // 错后端的 model id 喂给 CLI（claude 吃到 'gpt-5.5' 即永久报错）。
-        const rec = await getSession(state.threadId);
-        if (state.backend && rec && rec.backend !== state.backend) {
-          state.note = '⚠️ 会话后端已切换，这张卡已过期——请重新发 /model';
+        // Check the bridge's current catalog (possibly cached), not a forced live RPC.
+        const models = await listModels(backendFor(state.backend)).catch(() => [] as ModelInfo[]);
+        const project = await getProjectByChatId(state.chatId);
+        if (
+          !project ||
+          project.createdAt !== state.projectCreatedAt ||
+          project.cwd !== state.cwd ||
+          !isUserAllowedInProject(cfg, project, state.requesterOpenId) ||
+          turnSession(state.baseKey, project, state.requesterOpenId).sessionKey !== state.threadId
+        ) {
+          state.note = '⚠️ 项目或权限已变更，这张卡已过期。';
           return buildModelCard(state);
         }
-        state.model = option;
-        // re-pick a valid effort if the new model doesn't support the current one
-        const m = state.models.find((x) => x.id === option);
-        if (m && m.supportedEfforts.length && !m.supportedEfforts.includes(state.effort)) {
-          state.effort = m.defaultEffort;
+        const model = models.find((m) => m.id === id && !m.hidden);
+        const effort = model?.supportedEfforts.find((e) => e === option && offered?.supportedEfforts.includes(e));
+        if (!model || !offered || (!changingModel && !effort)) {
+          state.note = '⚠️ 模型或推理强度不可用，未保存。请重新发 /model。';
+          return buildModelCard(state);
         }
-        await patchSession(state.threadId, { model: state.model, effort: state.effort });
-        state.note = `✅ 已切换模型「${m?.displayName ?? option}」，下一轮生效`;
+
+        // An A → B → A /resume reuses the host id but not the binding's
+        // creation time. Compare and patch under the same session-store lock.
+        let warning = '⚠️ 会话或模型已更换，未保存。请重新发 /model。';
+        let saved: { model: string; effort?: ReasoningEffort } | undefined;
+        await patchSession(state.threadId, (rec) => {
+          if (
+            rec.chatId !== state.chatId ||
+            rec.backend !== state.backend ||
+            rec.sessionId !== state.sessionId ||
+            rec.createdAt !== state.sessionCreatedAt ||
+            rec.cwd !== state.cwd ||
+            (!changingModel && rec.model !== id)
+          ) return null;
+          const levels = model.supportedEfforts;
+          // Omitting effort cannot clear an override on an already-live thread.
+          if (!levels.length && rec.effort) {
+            warning = '⚠️ 该模型不支持当前会话的推理强度设置，未切换。';
+            return null;
+          }
+          const fallback = levels.includes(model.defaultEffort) ? model.defaultEffort : levels[0];
+          const current = rec.effort && levels.includes(rec.effort) ? rec.effort : fallback;
+          saved = { model: id, effort: changingModel ? current : effort };
+          return saved;
+        });
+        if (!saved) {
+          state.note = warning;
+          return buildModelCard(state);
+        }
+        state.model = saved.model;
+        state.effort = saved.effort;
+        state.models = models;
+        state.note = changingModel ? `✅ 已保存模型「${model.displayName}」` : '✅ 已保存推理强度';
         return buildModelCard(state);
       });
-    })
-    .on(MC.effort, ({ evt, option }) => {
-      const state = authPending(modelPending, evt);
-      if (!state || !option) return;
-      settleUpdate(evt.messageId, async () => {
-        state.effort = option as ReasoningEffort;
-        await patchSession(state.threadId, { effort: state.effort });
-        state.note = '✅ 已设置 effort，下一轮生效';
-        return buildModelCard(state);
-      });
-    })
+    });
+  }
+
+  dispatcher
     .on(RES.pick, ({ evt, value }) => {
       const state = authPending(resumePending, evt);
       const sessionId = typeof value.t === 'string' ? value.t : undefined;
