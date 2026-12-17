@@ -280,7 +280,9 @@ export class StreamingImages {
   private readonly keys = new Map<string, string>();
   /** Sources already given a streaming attempt (each ref is tried once). */
   private readonly attempted = new Set<string>();
-  private pending = new Set<Promise<void>>();
+  private readonly inFlight = new Set<string>();
+  private readonly pending = new Set<Promise<void>>();
+  private phase: 'live' | 'finalizing' | 'closed' = 'live';
   private lastScan = '';
 
   constructor(
@@ -296,6 +298,7 @@ export class StreamingImages {
 
   /** Scan `text` for refs not yet attempted and upload them in the background. */
   refresh(text: string): void {
+    if (this.phase !== 'live') return;
     if (text === this.lastScan) return; // same snapshot as the last frame
     this.lastScan = text;
     if (!text.includes('![')) return; // cheap bail: the overwhelmingly common case
@@ -306,13 +309,7 @@ export class StreamingImages {
       .slice(0, room);
     if (fresh.length === 0) return;
     for (const src of fresh) this.attempted.add(src);
-    const task = this.upload(fresh)
-      .then((uploaded) => {
-        for (const [src, key] of uploaded) this.keys.set(src, key);
-        if (uploaded.size > 0) this.repaint();
-      })
-      .catch((err: unknown) => log.fail('outbound', err, { phase: 'stream-images' }));
-    this.track(task);
+    this.uploadImages(fresh);
   }
 
   /**
@@ -331,19 +328,12 @@ export class StreamingImages {
    * parking the card on 「正在输出」forever (issue #14 "一显示就卡").
    */
   async finalize(finalAnswer: string): Promise<ReadonlyMap<string, string>> {
-    const deadline = Date.now() + IMAGE_FINALIZE_GRACE_MS;
-    // Only refs that still have no key: `attempted` already spent part of the
-    // reply's {@link MAX_IMAGES} budget on the streaming pass, so handing the
-    // WHOLE source list to `upload` again let the cap be consumed by re-trying
-    // refs that had already failed — and starved a ref that first appeared in
-    // the final answer.
-    const missing = imageSources(finalAnswer).filter((src) => !this.keys.has(src));
-    const tail = missing.length === 0 ? Promise.resolve() : this.uploadImages(missing);
-    const settled = (async (): Promise<void> => {
-      await this.settle(deadline);
-      await tail;
-    })();
-    if (await raceDeadline(settled, IMAGE_FINALIZE_GRACE_MS)) {
+    if (this.phase === 'closed') return this.keys;
+    this.phase = 'finalizing';
+    // Retry failed streaming refs, but share any requests still in progress.
+    const missing = imageSources(finalAnswer).filter((src) => !this.keys.has(src) && !this.inFlight.has(src));
+    if (missing.length) this.uploadImages(missing);
+    if (await raceDeadline(Promise.all(this.pending), IMAGE_FINALIZE_GRACE_MS)) {
       log.warn('outbound', 'image-finalize-timeout', {
         deadlineMs: IMAGE_FINALIZE_GRACE_MS,
         pending: this.pending.size,
@@ -353,33 +343,39 @@ export class StreamingImages {
     return this.keys;
   }
 
-  /** Upload `sources` and fold the keys in, logging (never throwing) a failure. */
-  private uploadImages(sources: string[]): Promise<void> {
-    return this.upload(sources)
-      .then((uploaded) => {
-        for (const [src, key] of uploaded) this.keys.set(src, key);
-      })
-      .catch((err: unknown) => log.fail('outbound', err, { phase: 'final-images' }));
-  }
-
-  /**
-   * Wait for in-flight uploads, but never past `deadline` (an absolute epoch ms,
-   * shared with the tail pass so the two together cost one grace, not two). The
-   * deadline is absolute on purpose: re-arming a relative timeout per round would
-   * turn a steady trickle of uploads into an unbounded wait.
-   */
-  private async settle(deadline: number): Promise<void> {
-    while (this.pending.size > 0) {
-      const left = deadline - Date.now();
-      if (left <= 0) return;
-      if (await raceDeadline(Promise.all([...this.pending]).then(() => undefined), left)) return;
+  /** Once finalize has sealed the batch list, a successful batch can repaint
+   * immediately, without waiting for an unrelated slow one. */
+  async waitForMoreImages(rendered: number): Promise<boolean> {
+    while (!this.closed && this.keys.size === rendered && this.pending.size) {
+      await Promise.race(this.pending);
     }
+    return !this.closed && this.keys.size > rendered;
   }
 
-  /** Track a background task so {@link settle} can wait for it. */
-  private track(task: Promise<void>): void {
+  /** Retire this worker without trying to cancel SDK requests already sent. */
+  close(): void {
+    this.phase = 'closed';
+  }
+
+  get closed(): boolean {
+    return this.phase === 'closed';
+  }
+
+  private uploadImages(sources: string[]): void {
+    for (const src of sources) this.inFlight.add(src);
+    const phase = this.phase === 'live' ? 'stream-images' : 'final-images';
+    const task = this.upload(sources)
+      .then((uploaded) => {
+        if (this.phase === 'closed') return;
+        for (const [src, key] of uploaded) this.keys.set(src, key);
+        if (this.phase === 'live' && uploaded.size > 0) this.repaint();
+      })
+      .catch((err: unknown) => log.fail('outbound', err, { phase }))
+      .finally(() => {
+        for (const src of sources) this.inFlight.delete(src);
+        this.pending.delete(task);
+      });
     this.pending.add(task);
-    void task.then(() => this.pending.delete(task));
   }
 }
 
@@ -389,7 +385,7 @@ export class StreamingImages {
  * result is ignored, or folded in by whatever awaits it later), and the caller
  * gets to draw its frame NOW.
  */
-function raceDeadline(p: Promise<void>, ms: number): Promise<boolean> {
+function raceDeadline(p: Promise<unknown>, ms: number): Promise<boolean> {
   return Promise.race([
     p.then(() => false),
     new Promise<boolean>((resolve) => {

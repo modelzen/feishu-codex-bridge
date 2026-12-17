@@ -182,13 +182,18 @@ export function attachRunImages(opts: {
   const worker = new StreamingImages(upload, () => {
     // The map is mutated in place, so the frame built below already carries every
     // key that has landed — including the ones that arrived before this repaint.
-    rc.images = worker.images;
-    void stream.updateLiveCard(channel, buildRunCard(rc)).catch(() => undefined);
+    void stream.updateLiveCard(channel, buildRunCard(rc), worker).catch(() => undefined);
   });
   // Point at the live map up-front too: any frame built from here on sees keys as
   // they arrive, without waiting for a repaint.
   rc.images = worker.images;
-  stream.setImageWorker(worker, () => runningAnswerText(rc.rs));
+  stream.setImageWorker(worker, () => runningAnswerText(rc.rs), () => {
+    if (rc.rs.terminal === 'running') return undefined;
+    // Keep the worker's image map and the file delivery rows live.
+    // RunState is immutable, but the owner can replace rc.rs or append voices.
+    const snapshot = { ...rc, voiceMessages: rc.voiceMessages?.slice(), images: worker.images };
+    return (demoted) => demoted ? buildRunCardPlain(snapshot) : buildRunCard(snapshot);
+  });
   return worker;
 }
 

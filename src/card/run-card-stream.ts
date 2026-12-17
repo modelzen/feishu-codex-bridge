@@ -5,6 +5,8 @@ import { isCardIdNotReady } from './managed';
 import type { StreamingImages } from './outbound-images';
 import { serializeRuntimeCard } from './runtime-card-icons';
 
+type TerminalSnapshot = () => ((demoted: boolean) => CardObject) | undefined;
+
 /**
  * Min gap between throttled stream pushes. Finer = smoother chunked growth
  * (each push shows the full text so far). Live cards run with
@@ -97,7 +99,12 @@ export class RunCardStream {
   /** Optional per-turn background image uploader (see {@link setImageWorker}).
    * Deliberately not part of the push path: event consumption asks it to scan,
    * never waits on it. */
-  private imageWorker: { uploads: StreamingImages; text: () => string } | null = null;
+  private imageWorker: {
+    uploads: StreamingImages;
+    text: () => string;
+    snapshot?: TerminalSnapshot;
+    demoted?: boolean;
+  } | null = null;
   private cardId = '';
   private _messageId = '';
   private seq = 0;
@@ -155,8 +162,15 @@ export class RunCardStream {
    * new `![](…)` refs on every frame, and a resolved `image_key` repaints the
    * live card, which is how an image appears mid-turn instead of only at the end.
    */
-  setImageWorker(uploads: StreamingImages, text: () => string): void {
-    this.imageWorker = { uploads, text };
+  setImageWorker(uploads: StreamingImages, text: () => string, snapshot?: TerminalSnapshot): void {
+    this.closeImages();
+    this.imageWorker = { uploads, text, snapshot };
+  }
+
+  /** Retire both pending uploads and image repaints waiting for a push slot. */
+  closeImages(): void {
+    this.imageWorker?.uploads.close();
+    this.imageWorker = null;
   }
 
   /**
@@ -407,7 +421,13 @@ export class RunCardStream {
    * update fires inside a ⏹ click's 3s window — waits out the window and
    * retries once. Returns whether the requested frame is observably on the
    * entity, so terminal callers can emit a truthful fallback notification. */
-  updateCard(channel: LarkChannel, fullCard: CardObject): Promise<boolean> {
+  updateCard(channel: LarkChannel, fullCard: CardObject, intent: 'replace' | 'demote' = 'replace'): Promise<boolean> {
+    // Demotion keeps the same turn's answer, including file rows and image
+    // batches that may have changed since the first terminal frame.
+    if (this.liveUpdatesFrozen && this.imageWorker) {
+      if (intent === 'demote') this.imageWorker.demoted = true;
+      else this.closeImages();
+    }
     return this.enqueueForcedUpdate(channel, fullCard);
   }
 
@@ -446,9 +466,9 @@ export class RunCardStream {
    * late callbacks become a no-op. Repaints accepted before the freeze share
    * the forced-update tail and therefore finish before the terminal frame.
    */
-  updateLiveCard(channel: LarkChannel, fullCard: CardObject): Promise<boolean> {
+  updateLiveCard(channel: LarkChannel, fullCard: CardObject, images?: StreamingImages): Promise<boolean> {
     if (this.liveUpdatesFrozen) return Promise.resolve(false);
-    return this.enqueueForcedUpdate(channel, fullCard);
+    return this.enqueueForcedUpdate(channel, fullCard, images);
   }
 
   /**
@@ -458,16 +478,36 @@ export class RunCardStream {
    * control) may still use {@link updateCard}.
    */
   finalizeCard(channel: LarkChannel, fullCard: CardObject): Promise<boolean> {
+    if (this.liveUpdatesFrozen) this.closeImages();
     this.liveUpdatesFrozen = true;
-    return this.enqueueForcedUpdate(channel, fullCard);
+    const terminal = this.enqueueForcedUpdate(channel, fullCard);
+    const worker = this.imageWorker;
+    if (worker) {
+      // Capture before awaiting the network: a key arriving during that write
+      // is just as late as one arriving afterwards. Never hold up another turn.
+      let rendered = worker.uploads.images.size;
+      const render = worker.snapshot?.();
+      void terminal.then(async () => {
+        while (render && await worker.uploads.waitForMoreImages(rendered)) {
+          if (this.imageWorker !== worker) return;
+          // Coalesce batches that arrived while the previous write was pending.
+          rendered = worker.uploads.images.size;
+          await this.enqueueForcedUpdate(channel, render(!!worker.demoted), worker.uploads);
+        }
+      }).catch((err: unknown) => log.fail('outbound', err, { phase: 'terminal-images' }))
+        .finally(() => { if (this.imageWorker === worker) this.closeImages(); });
+    }
+    return terminal;
   }
 
-  private enqueueForcedUpdate(channel: LarkChannel, fullCard: CardObject): Promise<boolean> {
+  private enqueueForcedUpdate(channel: LarkChannel, fullCard: CardObject, images?: StreamingImages): Promise<boolean> {
     if (!this.cardId) return Promise.resolve(false);
+    const active = () => !images || (!images.closed && this.imageWorker?.uploads === images);
     // Capture the exact frame at invocation time; callers often mutate their
     // RunCardState again while this queued network write is waiting its turn.
     const data = JSON.stringify(fullCard);
     const task = this.forcedUpdateTail.then(async () => {
+      if (!active()) return false;
       // Overlay at dispatch time: an already-queued demotion must not restore
       // a stale "get" button after delivery completed.
       const frame = JSON.parse(data) as CardBody;
@@ -479,7 +519,7 @@ export class RunCardStream {
         return el;
       };
       if (frame.body?.elements) frame.body.elements = frame.body.elements.map(overlay);
-      return this.pushForcedUpdate(channel, await serializeRuntimeCard(frame, channel.rawClient));
+      return this.pushForcedUpdate(channel, await serializeRuntimeCard(frame, channel.rawClient), active);
     });
     // A surprising transport failure must not poison the serialization tail and
     // prevent the terminal frame. pushForcedUpdate normally absorbs failures,
@@ -491,7 +531,7 @@ export class RunCardStream {
     return task;
   }
 
-  private async pushForcedUpdate(channel: LarkChannel, data: string): Promise<boolean> {
+  private async pushForcedUpdate(channel: LarkChannel, data: string, active: () => boolean): Promise<boolean> {
     if (!this.cardId) return false;
     const push = async (): Promise<void> => {
       assertCardkitSuccess(
@@ -504,6 +544,7 @@ export class RunCardStream {
     };
     for (let i = 0; ; i++) {
       await this.pacer?.wait();
+      if (!active()) return false; // retired during serialization, pacing or retry backoff
       try {
         await push();
         return true;

@@ -2356,7 +2356,7 @@ export function createOrchestrator(
       try {
         await new Promise((r) => setTimeout(r, CARD_SETTLE_MS));
         if (rc && stream) {
-          await stream.updateCard(channel, buildRunCardPlain(rc));
+          await stream.updateCard(channel, buildRunCardPlain(rc), 'demote');
           return;
         }
         const res = await channel.rawClient.im.v1.message.get({ path: { message_id: key } });
@@ -4222,7 +4222,7 @@ export function createOrchestrator(
       if (prev && prev !== cardMsgId) {
         const prevState = runCards.get(prev);
         const prevStream = runStreams.get(prev);
-        if (prevState && prevStream) void prevStream.updateCard(channel, buildRunCardPlain(prevState));
+        if (prevState && prevStream) void prevStream.updateCard(channel, buildRunCardPlain(prevState), 'demote');
         runCards.delete(prev);
         runStreams.delete(prev);
       }
@@ -4886,7 +4886,7 @@ export function createOrchestrator(
       if (prev && prev !== msgId) {
         const prevState = runCards.get(prev);
         const prevStream = runStreams.get(prev);
-        if (prevState && prevStream) void prevStream.updateCard(channel, buildRunCardPlain(prevState));
+        if (prevState && prevStream) void prevStream.updateCard(channel, buildRunCardPlain(prevState), 'demote');
         runCards.delete(prev);
         runStreams.delete(prev);
       }
@@ -4910,7 +4910,7 @@ export function createOrchestrator(
         replyInThread: !opts.flat, cardId: ctx.stream.getCardId(),
       }, (elementId, element) => ctx.stream!.updateElement(channel, elementId, element));
       ctx.rc.images = await ctx.stream.settleImages(answerText);
-      await ctx.stream.updateCard(channel, buildRunCard(ctx.rc));
+      await ctx.stream.finalizeCard(channel, buildRunCard(ctx.rc));
       runsByCard.delete(ctx.cardMsgId);
       promoteCard(ctx.cardMsgId, ctx.rc);
     };
